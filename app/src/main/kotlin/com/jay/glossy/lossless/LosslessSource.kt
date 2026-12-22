@@ -354,9 +354,9 @@ object LosslessSource {
 
     /**
      * Called when a lossless master stalls or errors during playback. A
-     * built-in Arcod master moves down one quality tier (27 -> 7 -> 6) and
-     * this returns true so the player can reload the track at the lower
-     * bitrate. When CD quality fails too, or the master came from another
+     * built-in Arcod master above CD quality moves down one tier and this
+     * returns true so the player can reload the track at the lower bitrate.
+     * When the CD-quality tier fails too, or the master came from another
      * source, the track is suspended and the next resolve falls back to
      * YouTube; false means there is no lower tier to retry.
      */

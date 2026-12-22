@@ -3038,6 +3038,10 @@ class MusicService :
             player.stop()
             if (reloads > 2) {
                 LosslessSource.suspendFor(mediaId)
+                // Cached master bytes kept under the song id would be spliced
+                // into the YouTube fallback stream and garble it, so they go
+                // only once the track gives up on lossless.
+                playerCache.removeResource(mediaId)
             } else {
                 LosslessSource.downgradeOrSuspend(mediaId)
             }
@@ -4186,6 +4190,7 @@ class MusicService :
             val mediaId = dataSpec.key ?: error("No media id")
 
             val shouldBypassCache = bypassCacheForQualityChange.contains(mediaId)
+            var cachedFormat: FormatEntity? = null
 
             if (!shouldBypassCache) {
                 val usePlayerCache = dataStore.get(EnableSongCacheKey, true)
@@ -4196,6 +4201,7 @@ class MusicService :
                     runBlocking(Dispatchers.IO) {
                         database.getSongByIdBlocking(mediaId)
                     }
+                cachedFormat = cachedSong?.format
 
                 val contentLength =
                     cachedSong?.format?.contentLength?.takeIf { it > 0L }
@@ -4304,6 +4310,12 @@ class MusicService :
             run {
                 val format = nonNullPlayback.format
                 val lossless = nonNullPlayback.lossless
+                if (lossless == null && cachedFormat?.isLosslessMaster() == true) {
+                    // This song fell back to YouTube after its master was
+                    // suspended. Its partial FLAC cache spans cannot be mixed
+                    // with the YouTube stream, so drop them before reading.
+                    playerCache.removeResource(mediaId)
+                }
                 markLosslessActive(mediaId, lossless != null)
                 // A master's own byte length is what the player caches under
                 // this id; YouTube's length describes a different stream and

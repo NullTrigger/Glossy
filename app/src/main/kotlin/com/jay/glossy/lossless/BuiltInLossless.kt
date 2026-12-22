@@ -571,15 +571,16 @@ internal object LosslessMatch {
 /**
  * Automatic lossless lookup used when no endpoint or override is configured.
  *
- * Arcod (Qobuz) is asked for CD-quality masters (quality 6, 16-bit/44.1 kHz),
- * with Kuwo through the flac.music.hi.cn resolver as fallback. Hi-res 24-bit
- * masters are deliberately skipped: Android's AudioTrack/MediaCodec output
- * cannot reliably play 24-bit or 96/192 kHz PCM and turns many of those tracks
- * into silent playback once the short initial buffer drains, and their 340–1600
- * KB/s bitrates starve on mobile connections. Every candidate stream is still
- * verified before it is handed to Media3: a range probe must start with `fLaC`,
- * carry a valid STREAMINFO block, agree with the row's duration, fit the output
- * format and arrive faster than the master needs to play in real time.
+ * Arcod (Qobuz) is asked for CD-quality masters first (quality 6, 16-bit/
+ * 44.1 kHz) and only falls through to its 24-bit hi-res tiers (7, 27) when the
+ * CD tier is not offered, with Kuwo through the flac.music.hi.cn resolver as
+ * fallback. CD-quality FLAC (~1 Mbps) starts fast and rarely starves; hi-res
+ * masters need several times the bandwidth and are only accepted when the
+ * throughput probe shows the connection can sustain them. Every candidate
+ * stream is verified before it is handed to Media3: a range probe must start
+ * with `fLaC`, carry a valid STREAMINFO block, agree with the row's duration,
+ * fit the output channel count and arrive faster than the master needs to play
+ * in real time.
  */
 internal object BuiltInLossless {
     const val DISPLAY_NAME = "Arcod + Kuwo"
@@ -594,10 +595,9 @@ internal object BuiltInLossless {
     private const val PROBE_WINDOW_NS = 1_500_000_000L
     private const val PROBE_MIN_SAMPLE_BYTES = 64 * 1024
     private const val THROUGHPUT_HEADROOM = 1.15
-    private const val MAX_SUPPORTED_BIT_DEPTH = 16
-    private const val MAX_SUPPORTED_SAMPLE_RATE_HZ = 48_000
     private const val MAX_CANDIDATES_PER_PROVIDER = 2
-    private const val TOTAL_BUDGET_NS = 8_000_000_000L
+    private const val TOTAL_BUDGET_NS = 11_000_000_000L
+    private const val PROVIDER_BUDGET_NS = 6_000_000_000L
     private const val ARCOD_EXPIRY_SECONDS = 300
     private const val KUWO_EXPIRY_SECONDS = 1_800
     private const val KUWO_COOLDOWN_MS = 3 * 60 * 1_000L
@@ -605,10 +605,10 @@ internal object BuiltInLossless {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) " +
             "Chrome/124.0.0.0 Mobile Safari/537.36"
 
-    // Quality 6 is 16-bit/44.1 kHz CD-quality FLAC. Higher Arcod tiers are
-    // 24-bit hi-res masters (up to 192 kHz) that Android cannot reliably route
-    // to AudioTrack and that need several times the mobile bandwidth.
-    private val ARCOD_QUALITIES = intArrayOf(6)
+    // Quality 6 is 16-bit/44.1 kHz CD-quality FLAC. Tiers 7 and 27 are 24-bit
+    // hi-res masters; they are only asked for when the CD tier is missing so a
+    // stable master is preferred over a bandwidth-hungry one.
+    private val ARCOD_QUALITIES = intArrayOf(6, 7, 27)
 
     private val ARCOD_HEADERS =
         mapOf(
@@ -648,6 +648,8 @@ internal object BuiltInLossless {
         val info: FlacStreamInfo?,
         val contentLength: Long,
         val failure: String,
+        /** The provider itself is down; trying its other tiers or rows is wasted time. */
+        val unavailable: Boolean = false,
     )
 
     private data class ThroughputSample(
@@ -671,18 +673,22 @@ internal object BuiltInLossless {
         val query = LosslessQuery(cleanTitle, artist?.trim().orEmpty(), durationSeconds.coerceAtLeast(0))
         val failures = ArrayList<String>(2)
         // One deadline for both catalogues: a dead provider must not double the
-        // time the player waits before it can start the YouTube stream.
+        // time the player waits before it can start the YouTube stream. Each
+        // catalogue gets its own slice so a slow Arcod cannot leave Kuwo with
+        // no time at all when Arcod is down.
         val deadlineNanos = System.nanoTime() + TOTAL_BUDGET_NS
+        val arcodDeadline = minOf(deadlineNanos, System.nanoTime() + PROVIDER_BUDGET_NS)
 
         val arcod =
-            runCatching { resolveArcod(query, deadlineNanos, maxArcodQuality) }
+            runCatching { resolveArcod(query, arcodDeadline, maxArcodQuality) }
                 .onFailure { Timber.tag(TAG).w(it, "Arcod lossless lookup failed") }
                 .getOrNull()
         if (arcod != null && arcod.stream != null) return arcod
         failures += "Arcod: ${arcod?.failure?.takeIf { it.isNotBlank() } ?: "failed"}"
 
+        val kuwoDeadline = minOf(deadlineNanos, System.nanoTime() + PROVIDER_BUDGET_NS)
         val kuwo =
-            runCatching { resolveKuwo(query, deadlineNanos) }
+            runCatching { resolveKuwo(query, kuwoDeadline) }
                 .onFailure { Timber.tag(TAG).w(it, "Kuwo lossless lookup failed") }
                 .getOrNull()
         if (kuwo != null && kuwo.stream != null) return kuwo
@@ -742,7 +748,7 @@ internal object BuiltInLossless {
                         is TextOutcome.Success -> LosslessMatch.parseArcodStreamUrl(outcome.body)
                         is TextOutcome.HttpError -> {
                             failure = "stream answered ${outcome.code}"
-                            if (outcome.code == 403 || outcome.code == 429) {
+                            if (outcome.code == 403 || outcome.code == 429 || outcome.code >= 500) {
                                 return BuiltInResult(null, failure)
                             }
                             null
@@ -765,6 +771,7 @@ internal object BuiltInLossless {
                     )
                 }
                 failure = probe.failure.ifBlank { "stream could not be verified" }
+                if (probe.unavailable) return BuiltInResult(null, failure)
             }
         }
         return BuiltInResult(null, failure)
@@ -847,7 +854,7 @@ internal object BuiltInLossless {
                     is TextOutcome.Success -> LosslessMatch.parseKuwoStreamUrl(outcome.body, candidate.id)
                     is TextOutcome.HttpError -> {
                         failure = "stream answered ${outcome.code}"
-                        if (outcome.code == 403 || outcome.code == 429) {
+                        if (outcome.code == 403 || outcome.code == 429 || outcome.code >= 500) {
                             kuwoCooldownUntilMs = System.currentTimeMillis() + KUWO_COOLDOWN_MS
                             return BuiltInResult(null, failure)
                         }
@@ -874,6 +881,7 @@ internal object BuiltInLossless {
                 )
             }
             failure = probe.failure.ifBlank { "stream could not be verified" }
+            if (probe.unavailable) return BuiltInResult(null, failure)
         }
         return BuiltInResult(null, failure)
     }
@@ -925,16 +933,18 @@ internal object BuiltInLossless {
         return try {
             client.newCall(request).execute().use { response ->
                 if (response.code != 200 && response.code != 206) {
-                    return FlacProbe(null, 0L, "stream answered ${response.code}")
+                    return FlacProbe(
+                        null,
+                        0L,
+                        "stream answered ${response.code}",
+                        unavailable = response.code >= 500,
+                    )
                 }
                 val body = response.body ?: return FlacProbe(null, 0L, "empty stream")
                 val sample = readThroughputSample(body.byteStream())
                 val info = FlacStreamInfo.parse(sample.bytes) ?: return FlacProbe(null, 0L, "stream was not FLAC")
                 if (info.channels > MAX_SUPPORTED_CHANNELS) {
                     return FlacProbe(null, 0L, "multichannel master is not supported")
-                }
-                if (info.bitDepth > MAX_SUPPORTED_BIT_DEPTH || info.sampleRateHz > MAX_SUPPORTED_SAMPLE_RATE_HZ) {
-                    return FlacProbe(null, 0L, "hi-res master is not supported by the audio output")
                 }
                 if (!info.durationMatches(expectedDurationSeconds)) {
                     return FlacProbe(null, 0L, "stream duration did not match")
@@ -960,9 +970,9 @@ internal object BuiltInLossless {
                 FlacProbe(info, contentLength, "")
             }
         } catch (error: InterruptedIOException) {
-            FlacProbe(null, 0L, "timed out")
+            FlacProbe(null, 0L, "timed out", unavailable = true)
         } catch (error: IOException) {
-            FlacProbe(null, 0L, "could not be reached")
+            FlacProbe(null, 0L, "could not be reached", unavailable = true)
         }
     }
 
