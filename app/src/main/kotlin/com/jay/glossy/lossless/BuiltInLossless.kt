@@ -571,15 +571,15 @@ internal object LosslessMatch {
 /**
  * Automatic lossless lookup used when no endpoint or override is configured.
  *
- * Arcod (Qobuz) is asked first for the best master it has — quality 27
- * (24-bit up to 192 kHz) when the label supplies one, falling through 7
- * (24-bit up to 96 kHz) and 6 (CD-quality 16-bit/44.1 kHz) before giving up.
- * Kuwo through the flac.music.hi.cn resolver is the fallback for tracks Arcod
- * lacks. Every candidate stream is verified before it is handed to Media3: a
- * range probe must start with `fLaC`, carry a valid STREAMINFO block, agree
- * with the row's duration and arrive faster than the master needs to play in
- * real time — a master that cannot keep up on this connection would start,
- * starve the player and fall silent.
+ * Arcod (Qobuz) is asked for CD-quality masters (quality 6, 16-bit/44.1 kHz),
+ * with Kuwo through the flac.music.hi.cn resolver as fallback. Hi-res 24-bit
+ * masters are deliberately skipped: Android's AudioTrack/MediaCodec output
+ * cannot reliably play 24-bit or 96/192 kHz PCM and turns many of those tracks
+ * into silent playback once the short initial buffer drains, and their 340–1600
+ * KB/s bitrates starve on mobile connections. Every candidate stream is still
+ * verified before it is handed to Media3: a range probe must start with `fLaC`,
+ * carry a valid STREAMINFO block, agree with the row's duration, fit the output
+ * format and arrive faster than the master needs to play in real time.
  */
 internal object BuiltInLossless {
     const val DISPLAY_NAME = "Arcod + Kuwo"
@@ -591,8 +591,11 @@ internal object BuiltInLossless {
     private const val KUWO_PAGE_SIZE = 20
     private const val PROBE_WINDOW_BYTES = 256 * 1024
     private const val PROBE_READ_CHUNK_BYTES = 16 * 1024
-    private const val PROBE_WINDOW_NS = 700_000_000L
+    private const val PROBE_WINDOW_NS = 1_500_000_000L
+    private const val PROBE_MIN_SAMPLE_BYTES = 64 * 1024
     private const val THROUGHPUT_HEADROOM = 1.15
+    private const val MAX_SUPPORTED_BIT_DEPTH = 16
+    private const val MAX_SUPPORTED_SAMPLE_RATE_HZ = 48_000
     private const val MAX_CANDIDATES_PER_PROVIDER = 2
     private const val TOTAL_BUDGET_NS = 8_000_000_000L
     private const val ARCOD_EXPIRY_SECONDS = 300
@@ -602,7 +605,10 @@ internal object BuiltInLossless {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) " +
             "Chrome/124.0.0.0 Mobile Safari/537.36"
 
-    private val ARCOD_QUALITIES = intArrayOf(27, 7, 6)
+    // Quality 6 is 16-bit/44.1 kHz CD-quality FLAC. Higher Arcod tiers are
+    // 24-bit hi-res masters (up to 192 kHz) that Android cannot reliably route
+    // to AudioTrack and that need several times the mobile bandwidth.
+    private val ARCOD_QUALITIES = intArrayOf(6)
 
     private val ARCOD_HEADERS =
         mapOf(
@@ -651,9 +657,8 @@ internal object BuiltInLossless {
 
     /**
      * @param maxArcodQuality highest Arcod quality code this lookup may ask
-     * for. The player lowers it for a track whose higher tier could not keep
-     * up, so the candidate ladder starts at the next sustainable tier instead
-     * of replaying the same oversized master.
+     * for, so a track suspended after a playback failure falls through to the
+     * next source instead of replaying the same master.
      */
     fun resolve(
         title: String?,
@@ -928,6 +933,9 @@ internal object BuiltInLossless {
                 if (info.channels > MAX_SUPPORTED_CHANNELS) {
                     return FlacProbe(null, 0L, "multichannel master is not supported")
                 }
+                if (info.bitDepth > MAX_SUPPORTED_BIT_DEPTH || info.sampleRateHz > MAX_SUPPORTED_SAMPLE_RATE_HZ) {
+                    return FlacProbe(null, 0L, "hi-res master is not supported by the audio output")
+                }
                 if (!info.durationMatches(expectedDurationSeconds)) {
                     return FlacProbe(null, 0L, "stream duration did not match")
                 }
@@ -960,23 +968,28 @@ internal object BuiltInLossless {
 
     /**
      * Reads the probe range once, timing the body transfer so the same request
-     * both verifies the FLAC header and estimates download speed. Stops at the
-     * byte cap or once a sample window has elapsed, whichever comes first, so
-     * a slow server costs a fraction of the range instead of the full 256 KB.
+     * both verifies the FLAC header and estimates download speed. Timing starts
+     * at the first body byte: counting TLS and first-byte latency made a fast
+     * connection look slower than a CD-quality FLAC needs. A sample shorter
+     * than [PROBE_MIN_SAMPLE_BYTES] is treated as inconclusive rather than a
+     * bandwidth failure.
      */
     private fun readThroughputSample(stream: InputStream): ThroughputSample {
         val bytes = ByteArray(PROBE_WINDOW_BYTES)
         var count = 0
         stream.use { input ->
-            val startedAt = System.nanoTime()
+            var firstByteAt = 0L
             while (count < bytes.size) {
                 val read = input.read(bytes, count, minOf(PROBE_READ_CHUNK_BYTES, bytes.size - count))
                 if (read == -1) break
+                if (firstByteAt == 0L) firstByteAt = System.nanoTime()
                 count += read
-                if (count > 0 && System.nanoTime() - startedAt >= PROBE_WINDOW_NS) break
+                if (count >= PROBE_MIN_SAMPLE_BYTES && System.nanoTime() - firstByteAt >= PROBE_WINDOW_NS) break
             }
-            val elapsedNanos = (System.nanoTime() - startedAt).coerceAtLeast(1L)
-            val bytesPerSecond = count * 1_000_000_000.0 / elapsedNanos
+            if (firstByteAt == 0L) firstByteAt = System.nanoTime()
+            val elapsedNanos = (System.nanoTime() - firstByteAt).coerceAtLeast(1L)
+            val bytesPerSecond =
+                if (count >= PROBE_MIN_SAMPLE_BYTES) count * 1_000_000_000.0 / elapsedNanos else 0.0
             return ThroughputSample(bytes.copyOf(count), bytesPerSecond)
         }
     }

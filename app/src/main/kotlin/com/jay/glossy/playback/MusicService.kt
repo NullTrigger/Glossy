@@ -679,6 +679,9 @@ class MusicService :
 
     private var handlingLosslessUnderrun: Boolean = false
 
+    /** Reload attempts spent on a lossless master before falling back to YouTube. */
+    private val losslessUnderrunReloads = mutableMapOf<String, Int>()
+
     private var currentMediaIdRetryCount = mutableMapOf<String, Int>()
     private val MAX_RETRY_PER_SONG = 3
     private val MAX_TRACKED_ACTIVE_LOSSLESS = 512
@@ -2989,11 +2992,11 @@ class MusicService :
     }
 
     /**
-     * A hi-res lossless master can be accepted while it probes fast enough and
-     * still starve once Media3's short buffer drains: the state falls from
-     * READY back to BUFFERING a few seconds in and stays silent. Treat that
-     * READY -> BUFFERING slip after real playback started as a bandwidth
-     * underrun so the track can move down a tier instead of hanging.
+     * A master can pass the range probe and still starve once Media3's short
+     * buffer drains: the state falls from READY back to BUFFERING a few seconds
+     * in and stays silent. Treat that READY -> BUFFERING slip after real
+     * playback started as a bandwidth underrun so the track can be reloaded
+     * from a fresh URL instead of hanging.
      */
     private fun shouldRecoverLosslessUnderrun(fromState: Int, toState: Int): Boolean {
         if (fromState != Player.STATE_READY || toState != Player.STATE_BUFFERING) return false
@@ -3014,19 +3017,32 @@ class MusicService :
         val index = player.currentMediaItemIndex
         if (index == C.INDEX_UNSET) return
 
+        val reloads = (losslessUnderrunReloads[mediaId] ?: 0) + 1
+        losslessUnderrunReloads[mediaId] = reloads
+        if (losslessUnderrunReloads.size > 128) {
+            losslessUnderrunReloads.entries.removeAll { it.key != mediaId }
+        }
+
         handlingLosslessUnderrun = true
         try {
             val position = player.currentPosition.coerceAtLeast(0L)
             val shouldResume = player.playWhenReady
             Timber
                 .tag(TAG)
-                .d("Lossless master for $mediaId stalled at ${position}ms; stepping down")
-            // stop() keeps playWhenReady and the position; downgrade and cache
-            // clearing happen before the reload so the resolver asks for the
-            // next lower tier instead of the cached master.
+                .d("Lossless master for $mediaId stalled at ${position}ms (reload $reloads)")
+            // stop() keeps playWhenReady and the position. Drop only the resolved
+            // URL so the next resolve fetches a fresh master; the player cache
+            // must stay intact so resuming at `position` does not re-download
+            // from byte zero and stall again. After two failed reloads suspend
+            // the master so this track falls back to YouTube's audible stream.
             player.stop()
-            val steppedDown = LosslessSource.downgradeOrSuspend(mediaId)
-            performAggressiveCacheClear(mediaId)
+            if (reloads > 2) {
+                LosslessSource.suspendFor(mediaId)
+            } else {
+                LosslessSource.downgradeOrSuspend(mediaId)
+            }
+            songUrlCache.remove(mediaId)
+            LosslessSource.forget(mediaId)
             lastSeekRealtimeMs = SystemClock.elapsedRealtime()
             hasStartedCurrentItem = false
             player.seekTo(index, position)
@@ -3034,9 +3050,7 @@ class MusicService :
             if (shouldResume) {
                 player.play()
             }
-            Timber
-                .tag(TAG)
-                .d("Reloading $mediaId after lossless stall (lower tier available=$steppedDown)")
+            Timber.tag(TAG).d("Reloading $mediaId after lossless stall")
         } catch (e: Exception) {
             Timber.tag(TAG).e(e, "Lossless stall recovery failed for $mediaId")
             handleFinalFailure()
@@ -3528,6 +3542,7 @@ class MusicService :
     private fun resetRetryCount(mediaId: String) {
         currentMediaIdRetryCount.remove(mediaId)
         recentlyFailedSongs.remove(mediaId)
+        losslessUnderrunReloads.remove(mediaId)
     }
 
     /**
