@@ -34,6 +34,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.datastore.preferences.core.Preferences
@@ -285,6 +286,9 @@ import kotlin.random.Random
 
 private const val INSTANT_SILENCE_SKIP_STEP_MS = 15_000L
 private const val INSTANT_SILENCE_SKIP_SETTLE_MS = 350L
+
+/** Grace after a seek before a lossless stall is treated as a bandwidth underrun. */
+private const val LOSSLESS_UNDERRUN_GRACE_MS = 1_500L
 
 /** Side-channel gain used while "Spatial Audio" is on (see [StereoWidenerAudioProcessor]). */
 
@@ -663,6 +667,17 @@ class MusicService :
 
     private fun isLosslessMasterActive(mediaId: String): Boolean =
         synchronized(activeLosslessIds) { mediaId in activeLosslessIds }
+
+    /** Last playback state delivered to [onPlaybackStateChanged], for stall detection. */
+    private var previousPlaybackState: Int = Player.STATE_IDLE
+
+    /** True once the current item has actually produced audio since it was loaded. */
+    private var hasStartedCurrentItem: Boolean = false
+
+    /** Elapsed-realtime stamp of the last user seek or item transition. */
+    private var lastSeekRealtimeMs: Long = 0L
+
+    private var handlingLosslessUnderrun: Boolean = false
 
     private var currentMediaIdRetryCount = mutableMapOf<String, Int>()
     private val MAX_RETRY_PER_SONG = 3
@@ -2790,6 +2805,10 @@ class MusicService :
         mediaItem: MediaItem?,
         reason: Int,
     ) {
+        lastSeekRealtimeMs = SystemClock.elapsedRealtime()
+        // A seamless transition can keep isPlaying true across items, so seed
+        // this from the current state instead of waiting for the next callback.
+        hasStartedCurrentItem = player.isPlaying
         // The track that was playing before this transition only gets marked as
         // "fully cached" if it advanced AUTOmatically (i.e. it actually finished),
         // never on a manual skip/seek. lastTransitionedMediaId must be read BEFORE
@@ -2903,6 +2922,12 @@ class MusicService :
     override fun onPlaybackStateChanged(
         @Player.State playbackState: Int,
     ) {
+        val previousState = previousPlaybackState
+        previousPlaybackState = playbackState
+        if (shouldRecoverLosslessUnderrun(previousState, playbackState)) {
+            handleLosslessUnderrun()
+        }
+
         if (playbackState == Player.STATE_ENDED) {
             // Check sleep timer guard - don't autoplay/repeat if sleep timer will pause
             val timer = sleepTimer ?: return
@@ -2954,6 +2979,69 @@ class MusicService :
 
         if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
             scrobbleManager?.onSongStop()
+        }
+    }
+
+    override fun onIsPlayingChanged(isPlaying: Boolean) {
+        if (isPlaying) {
+            hasStartedCurrentItem = true
+        }
+    }
+
+    /**
+     * A hi-res lossless master can be accepted while it probes fast enough and
+     * still starve once Media3's short buffer drains: the state falls from
+     * READY back to BUFFERING a few seconds in and stays silent. Treat that
+     * READY -> BUFFERING slip after real playback started as a bandwidth
+     * underrun so the track can move down a tier instead of hanging.
+     */
+    private fun shouldRecoverLosslessUnderrun(fromState: Int, toState: Int): Boolean {
+        if (fromState != Player.STATE_READY || toState != Player.STATE_BUFFERING) return false
+        if (!playerInitialized.value || !hasStartedCurrentItem || handlingLosslessUnderrun) return false
+        if (!player.playWhenReady) return false
+        if (audioQuality != AudioQuality.LOSSLESS || !isNetworkConnected.value) return false
+        if (castConnectionHandler?.isCasting?.value == true) return false
+        if (SystemClock.elapsedRealtime() - lastSeekRealtimeMs <= LOSSLESS_UNDERRUN_GRACE_MS) return false
+        val item = player.currentMediaItem ?: return false
+        if (item.localConfiguration?.uri?.scheme == "content") return false
+        return isLosslessMasterActive(item.mediaId)
+    }
+
+    private fun handleLosslessUnderrun() {
+        if (handlingLosslessUnderrun) return
+        val mediaId = player.currentMediaItem?.mediaId ?: return
+        if (!playerInitialized.value || !isLosslessMasterActive(mediaId)) return
+        val index = player.currentMediaItemIndex
+        if (index == C.INDEX_UNSET) return
+
+        handlingLosslessUnderrun = true
+        try {
+            val position = player.currentPosition.coerceAtLeast(0L)
+            val shouldResume = player.playWhenReady
+            Timber
+                .tag(TAG)
+                .d("Lossless master for $mediaId stalled at ${position}ms; stepping down")
+            // stop() keeps playWhenReady and the position; downgrade and cache
+            // clearing happen before the reload so the resolver asks for the
+            // next lower tier instead of the cached master.
+            player.stop()
+            val steppedDown = LosslessSource.downgradeOrSuspend(mediaId)
+            performAggressiveCacheClear(mediaId)
+            lastSeekRealtimeMs = SystemClock.elapsedRealtime()
+            hasStartedCurrentItem = false
+            player.seekTo(index, position)
+            player.prepare()
+            if (shouldResume) {
+                player.play()
+            }
+            Timber
+                .tag(TAG)
+                .d("Reloading $mediaId after lossless stall (lower tier available=$steppedDown)")
+        } catch (e: Exception) {
+            Timber.tag(TAG).e(e, "Lossless stall recovery failed for $mediaId")
+            handleFinalFailure()
+        } finally {
+            handlingLosslessUnderrun = false
         }
     }
 
@@ -3297,18 +3385,18 @@ class MusicService :
             return
         }
 
+        val wasLosslessMaster = mediaId != null && isLosslessMasterActive(mediaId)
         if (mediaId != null) {
-            if (audioQuality == AudioQuality.LOSSLESS && isNetworkConnected.value) {
-                val losslessMasterFailed =
-                    isLosslessMasterActive(mediaId) &&
-                        (isAudioRendererError(error) || isDecoderError(error))
-                if (losslessMasterFailed || (currentMediaIdRetryCount[mediaId] ?: 0) >= 1) {
-                    // A master this device cannot decode or route fails the same
-                    // way on every retry, and a master that already failed once
-                    // is unlikely to start working. Pause the lossless lane for
-                    // this track so the retry resolves YouTube's stream instead
-                    // of replaying the dead FLAC.
-                    LosslessSource.suspendFor(mediaId)
+            if (wasLosslessMaster && audioQuality == AudioQuality.LOSSLESS && isNetworkConnected.value) {
+                // Any failure of a lossless master - a bandwidth timeout after
+                // underrunning, a write error, a transient HTTP failure - steps
+                // down one Arcod tier (27 -> 7 -> 6) or suspends the source once
+                // CD quality fails too. The retry then resolves the lower tier or
+                // YouTube instead of replaying a master that cannot sustain.
+                if (LosslessSource.downgradeOrSuspend(mediaId)) {
+                    Timber
+                        .tag(TAG)
+                        .d("Stepped down lossless master for $mediaId after error ${error.errorCode}")
                 }
             }
             performAggressiveCacheClear(mediaId)
@@ -3369,6 +3457,16 @@ class MusicService :
         // For IO_BAD_HTTP_STATUS, try recovery first
         if (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
             Timber.tag(TAG).d("IO error detected (${error.errorCode}), attempting recovery")
+            handleGenericIOError(mediaId)
+            return
+        }
+
+        if (wasLosslessMaster && audioQuality == AudioQuality.LOSSLESS && isNetworkConnected.value) {
+            // Unclassified failures on a lossless master (for example an abrupt
+            // connection close surfacing as an unspecified IO error) used to fall
+            // straight through to skip/stop. Refresh and retry once; the tier
+            // was already lowered above so a repeat cannot loop on the master.
+            Timber.tag(TAG).d("Unclassified lossless error (${error.errorCode}), refreshing stream")
             handleGenericIOError(mediaId)
             return
         }
@@ -3467,10 +3565,11 @@ class MusicService :
     }
 
     /**
-     * Handles AudioTrack and decoder errors with safe recovery. The listener's
-     * intent to play is captured before pausing, and playback is resumed in the
-     * same main-thread turn right after prepare so a quick STATE_READY cannot
-     * cancel the resume step.
+     * Handles AudioTrack and decoder errors with safe recovery. stop() keeps
+     * playWhenReady and the position while tearing the audio sink down; the
+     * listener's intent is re-read right before prepare so a pause issued
+     * during the settle delay (focus loss, user pause) is respected, and a
+     * play issued during it (focus regained) is not lost.
      */
     private fun handleAudioRendererError(mediaId: String?) {
         if (mediaId == null) {
@@ -3480,13 +3579,9 @@ class MusicService :
 
         incrementRetryCount(mediaId)
 
-        val shouldResumePlayback =
-            (player.playWhenReady || wasPlayingBeforeAudioFocusLoss) &&
-                castConnectionHandler?.isCasting?.value != true
-
         retryJob?.cancel()
-        player.pause()
-        Timber.tag(TAG).d("Paused playback due to audio output error")
+        player.stop()
+        Timber.tag(TAG).d("Stopped playback due to audio output error")
         retryJob =
             scope.launch {
                 try {
@@ -3511,6 +3606,10 @@ class MusicService :
                         return@launch
                     }
 
+                    val shouldResumePlayback =
+                        player.playWhenReady &&
+                            castConnectionHandler?.isCasting?.value != true
+
                     // Seek to current position to force a clean audio renderer reinit
                     val currentPosition = player.currentPosition
                     player.seekTo(currentIndex, currentPosition)
@@ -3518,11 +3617,7 @@ class MusicService :
 
                     Timber.tag(TAG).d("Retrying playback for $mediaId after audio output error")
 
-                    if (shouldResumePlayback &&
-                        hasAudioFocus &&
-                        playerInitialized.value &&
-                        castConnectionHandler?.isCasting?.value != true
-                    ) {
+                    if (shouldResumePlayback && playerInitialized.value) {
                         player.play()
                     }
                 } catch (e: CancellationException) {
@@ -5133,6 +5228,7 @@ class MusicService :
         reason: Int,
     ) {
         if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+            lastSeekRealtimeMs = SystemClock.elapsedRealtime()
             scheduleCrossfade()
         }
     }

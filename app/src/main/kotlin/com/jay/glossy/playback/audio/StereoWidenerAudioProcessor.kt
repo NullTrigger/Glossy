@@ -96,15 +96,17 @@ class StereoWidenerAudioProcessor : AudioProcessor {
     override fun configure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         channelCount = inputAudioFormat.channelCount
         encoding = inputAudioFormat.encoding
+        isActive = false
 
         if (nativePtr == 0L) {
-            isActive = false
             return inputAudioFormat
         }
 
         val success = nativeConfigure(nativePtr, inputAudioFormat.sampleRate, channelCount, encoding)
         if (!success) {
-            throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+            // Stay inactive and pass the input format through so Media3 skips
+            // this processor instead of aborting the playback session.
+            return inputAudioFormat
         }
 
         isActive = true

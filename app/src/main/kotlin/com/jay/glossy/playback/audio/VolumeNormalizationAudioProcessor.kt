@@ -93,28 +93,35 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
     }
 
     override fun configure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (nativePtr == 0L) {
-            isActive = false
-            return inputAudioFormat
-        }
-
         sampleRate = inputAudioFormat.sampleRate
         channelCount = inputAudioFormat.channelCount
         encoding = inputAudioFormat.encoding
+        isActive = false
+
+        if (nativePtr == 0L) {
+            return inputAudioFormat
+        }
 
         bytesPerSample = when (encoding) {
             C.ENCODING_PCM_16BIT -> 2
             C.ENCODING_PCM_24BIT -> 3
             C.ENCODING_PCM_32BIT -> 4
             C.ENCODING_PCM_FLOAT -> 4
-            else -> throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+            else -> 0
+        }
+        if (bytesPerSample == 0 || channelCount <= 0 || sampleRate <= 0) {
+            Timber.tag(TAG).w("Inactive: unsupported audio format $inputAudioFormat")
+            return inputAudioFormat
         }
 
         Timber.tag(TAG).d("Configured: sampleRate=$sampleRate, channels=$channelCount, encoding=$encoding")
 
         val success = nativeConfigure(nativePtr, sampleRate, channelCount, encoding)
         if (!success) {
-            throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+            // Stay inactive and pass the input format through so Media3 skips
+            // this processor instead of aborting the playback session.
+            Timber.tag(TAG).w("Inactive: native normalization rejected $inputAudioFormat")
+            return inputAudioFormat
         }
 
         isActive = true

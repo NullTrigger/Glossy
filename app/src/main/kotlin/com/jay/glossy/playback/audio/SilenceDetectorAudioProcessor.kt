@@ -31,6 +31,10 @@ class SilenceDetectorAudioProcessor(
     private var channelCount = 0
     private var encoding = C.ENCODING_INVALID
 
+    // False for formats the analyser cannot read; Media3 then skips this
+    // processor instead of failing the whole playback session.
+    private var supported = false
+
     private var outputBuffer: ByteBuffer = EMPTY_BUFFER
     private var inputEnded = false
 
@@ -49,15 +53,15 @@ class SilenceDetectorAudioProcessor(
         sampleRate = inputAudioFormat.sampleRate
         channelCount = inputAudioFormat.channelCount
         encoding = inputAudioFormat.encoding
-
-        if (encoding != C.ENCODING_PCM_16BIT) {
-            throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
-        }
-
+        supported =
+            encoding == C.ENCODING_PCM_16BIT &&
+                channelCount > 0 &&
+                sampleRate > 0
+        if (!supported) clearSilenceState()
         return inputAudioFormat
     }
 
-    override fun isActive(): Boolean = true
+    override fun isActive(): Boolean = supported
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         if (!inputBuffer.hasRemaining()) {
@@ -66,7 +70,7 @@ class SilenceDetectorAudioProcessor(
         }
 
         // Analyze the incoming PCM for silence without mutating the buffer position.
-        if (instantModeEnabled && sampleRate > 0 && channelCount > 0) {
+        if (instantModeEnabled && supported) {
             detectSilence(inputBuffer)
         } else {
             clearSilenceState()
@@ -147,6 +151,7 @@ class SilenceDetectorAudioProcessor(
         sampleRate = 0
         channelCount = 0
         encoding = C.ENCODING_INVALID
+        supported = false
     }
 
     private fun replaceOutputBuffer(size: Int): ByteBuffer {

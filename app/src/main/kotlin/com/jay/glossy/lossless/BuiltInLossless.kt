@@ -575,9 +575,11 @@ internal object LosslessMatch {
  * (24-bit up to 192 kHz) when the label supplies one, falling through 7
  * (24-bit up to 96 kHz) and 6 (CD-quality 16-bit/44.1 kHz) before giving up.
  * Kuwo through the flac.music.hi.cn resolver is the fallback for tracks Arcod
- * lacks. Every candidate stream is verified with an 8 KB range probe before it
- * is handed to Media3: the probe must start with `fLaC`, carry a valid
- * STREAMINFO block and agree with the row's duration.
+ * lacks. Every candidate stream is verified before it is handed to Media3: a
+ * range probe must start with `fLaC`, carry a valid STREAMINFO block, agree
+ * with the row's duration and arrive faster than the master needs to play in
+ * real time — a master that cannot keep up on this connection would start,
+ * starve the player and fall silent.
  */
 internal object BuiltInLossless {
     const val DISPLAY_NAME = "Arcod + Kuwo"
@@ -587,7 +589,10 @@ internal object BuiltInLossless {
     private const val KUWO_ENDPOINT = "https://flac.music.hi.cn/ajax.php"
     private const val KUWO_PLATFORM = "kuwo"
     private const val KUWO_PAGE_SIZE = 20
-    private const val PROBE_BYTES = 8_192
+    private const val PROBE_WINDOW_BYTES = 256 * 1024
+    private const val PROBE_READ_CHUNK_BYTES = 16 * 1024
+    private const val PROBE_WINDOW_NS = 700_000_000L
+    private const val THROUGHPUT_HEADROOM = 1.15
     private const val MAX_CANDIDATES_PER_PROVIDER = 2
     private const val TOTAL_BUDGET_NS = 8_000_000_000L
     private const val ARCOD_EXPIRY_SECONDS = 300
@@ -639,7 +644,23 @@ internal object BuiltInLossless {
         val failure: String,
     )
 
-    fun resolve(title: String?, artist: String?, durationSeconds: Int): BuiltInResult {
+    private data class ThroughputSample(
+        val bytes: ByteArray,
+        val bytesPerSecond: Double,
+    )
+
+    /**
+     * @param maxArcodQuality highest Arcod quality code this lookup may ask
+     * for. The player lowers it for a track whose higher tier could not keep
+     * up, so the candidate ladder starts at the next sustainable tier instead
+     * of replaying the same oversized master.
+     */
+    fun resolve(
+        title: String?,
+        artist: String?,
+        durationSeconds: Int,
+        maxArcodQuality: Int = 27,
+    ): BuiltInResult {
         val cleanTitle = title?.trim().orEmpty()
         if (cleanTitle.isEmpty()) return BuiltInResult(null, "The track has no title to match")
         val query = LosslessQuery(cleanTitle, artist?.trim().orEmpty(), durationSeconds.coerceAtLeast(0))
@@ -649,7 +670,7 @@ internal object BuiltInLossless {
         val deadlineNanos = System.nanoTime() + TOTAL_BUDGET_NS
 
         val arcod =
-            runCatching { resolveArcod(query, deadlineNanos) }
+            runCatching { resolveArcod(query, deadlineNanos, maxArcodQuality) }
                 .onFailure { Timber.tag(TAG).w(it, "Arcod lossless lookup failed") }
                 .getOrNull()
         if (arcod != null && arcod.stream != null) return arcod
@@ -665,7 +686,11 @@ internal object BuiltInLossless {
         return BuiltInResult(null, failures.joinToString("; "))
     }
 
-    private fun resolveArcod(query: LosslessQuery, deadlineNanos: Long): BuiltInResult {
+    private fun resolveArcod(
+        query: LosslessQuery,
+        deadlineNanos: Long,
+        maxArcodQuality: Int,
+    ): BuiltInResult {
         val keywords = searchKeywords(query.title, query.artist)
         if (keywords.isEmpty()) return BuiltInResult(null, "no searchable title")
 
@@ -703,6 +728,7 @@ internal object BuiltInLossless {
         failure = "stream could not be verified"
         for (candidate in ranked.take(MAX_CANDIDATES_PER_PROVIDER)) {
             for (quality in ARCOD_QUALITIES) {
+                if (quality > maxArcodQuality) continue
                 if (!hasTime(deadlineNanos)) return BuiltInResult(null, "timed out")
                 val streamUrl = "$ARCOD_BASE/api/player/stream/${candidate.id}?quality=$quality"
                 val request = Request.Builder().url(streamUrl).withHeaders(ARCOD_HEADERS).get().build()
@@ -729,6 +755,7 @@ internal object BuiltInLossless {
                             fallbackDurationSeconds = candidate.durationSeconds,
                             expiresInSeconds = ARCOD_EXPIRY_SECONDS,
                             provider = BuiltInProvider.ARCOD,
+                            sourceQuality = quality,
                         ),
                     )
                 }
@@ -885,7 +912,7 @@ internal object BuiltInLossless {
         val request =
             Request.Builder()
                 .url(url)
-                .header("Range", "bytes=0-${PROBE_BYTES - 1}")
+                .header("Range", "bytes=0-${PROBE_WINDOW_BYTES - 1}")
                 .header("Accept-Encoding", "identity")
                 .header("User-Agent", USER_AGENT)
                 .get()
@@ -896,15 +923,33 @@ internal object BuiltInLossless {
                     return FlacProbe(null, 0L, "stream answered ${response.code}")
                 }
                 val body = response.body ?: return FlacProbe(null, 0L, "empty stream")
-                val bytes = readPrefix(body.byteStream(), PROBE_BYTES)
-                val info = FlacStreamInfo.parse(bytes) ?: return FlacProbe(null, 0L, "stream was not FLAC")
+                val sample = readThroughputSample(body.byteStream())
+                val info = FlacStreamInfo.parse(sample.bytes) ?: return FlacProbe(null, 0L, "stream was not FLAC")
                 if (info.channels > MAX_SUPPORTED_CHANNELS) {
                     return FlacProbe(null, 0L, "multichannel master is not supported")
                 }
                 if (!info.durationMatches(expectedDurationSeconds)) {
                     return FlacProbe(null, 0L, "stream duration did not match")
                 }
-                FlacProbe(info, totalLengthOf(response), "")
+                val contentLength = totalLengthOf(response)
+                val requiredBytesPerSecond =
+                    if (contentLength > 0L && info.durationSeconds > 0.0) {
+                        contentLength / info.durationSeconds
+                    } else {
+                        0.0
+                    }
+                if (sample.bytesPerSecond > 0.0 &&
+                    requiredBytesPerSecond > 0.0 &&
+                    requiredBytesPerSecond * THROUGHPUT_HEADROOM > sample.bytesPerSecond
+                ) {
+                    Timber.tag(TAG).d(
+                        "Skipping master that needs %.0f KB/s; probe measured %.0f KB/s",
+                        requiredBytesPerSecond / 1024.0,
+                        sample.bytesPerSecond / 1024.0,
+                    )
+                    return FlacProbe(null, 0L, "master exceeded available bandwidth")
+                }
+                FlacProbe(info, contentLength, "")
             }
         } catch (error: InterruptedIOException) {
             FlacProbe(null, 0L, "timed out")
@@ -913,17 +958,27 @@ internal object BuiltInLossless {
         }
     }
 
-    private fun readPrefix(stream: InputStream, limit: Int): ByteArray {
-        val bytes = ByteArray(limit)
+    /**
+     * Reads the probe range once, timing the body transfer so the same request
+     * both verifies the FLAC header and estimates download speed. Stops at the
+     * byte cap or once a sample window has elapsed, whichever comes first, so
+     * a slow server costs a fraction of the range instead of the full 256 KB.
+     */
+    private fun readThroughputSample(stream: InputStream): ThroughputSample {
+        val bytes = ByteArray(PROBE_WINDOW_BYTES)
         var count = 0
         stream.use { input ->
-            while (count < limit) {
-                val read = input.read(bytes, count, limit - count)
+            val startedAt = System.nanoTime()
+            while (count < bytes.size) {
+                val read = input.read(bytes, count, minOf(PROBE_READ_CHUNK_BYTES, bytes.size - count))
                 if (read == -1) break
                 count += read
+                if (count > 0 && System.nanoTime() - startedAt >= PROBE_WINDOW_NS) break
             }
+            val elapsedNanos = (System.nanoTime() - startedAt).coerceAtLeast(1L)
+            val bytesPerSecond = count * 1_000_000_000.0 / elapsedNanos
+            return ThroughputSample(bytes.copyOf(count), bytesPerSecond)
         }
-        return if (count == limit) bytes else bytes.copyOf(count)
     }
 
     private fun totalLengthOf(response: Response): Long {
@@ -943,6 +998,7 @@ internal object BuiltInLossless {
         fallbackDurationSeconds: Int,
         expiresInSeconds: Int,
         provider: BuiltInProvider,
+        sourceQuality: Int = 0,
     ): LosslessStream {
         val duration = info.durationSeconds.takeIf { it > 0.0 } ?: fallbackDurationSeconds.toDouble()
         val bitrate =
@@ -960,6 +1016,7 @@ internal object BuiltInLossless {
             expiresInSeconds = expiresInSeconds,
             provider = provider.label,
             contentLength = contentLength,
+            builtInQuality = sourceQuality,
         )
     }
 }

@@ -128,10 +128,12 @@ class CustomEqualizerAudioProcessor : AudioProcessor {
                 .d("Applied pending profile with ${filters.size} bands and ${profile.preamp} dB preamp")
         }
 
-        // Only support 16-bit PCM stereo/mono
-        if (encoding != C.ENCODING_PCM_16BIT || channelCount > 2) {
-            val exception = AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
-            throw exception // Rethrow, unsupported
+        // Only support 16-bit PCM mono/stereo. Other formats deactivate the
+        // processor so Media3 passes audio through without failing playback.
+        if (encoding != C.ENCODING_PCM_16BIT || channelCount !in 1..2) {
+            isActive = false
+            Timber.tag(TAG).w("Inactive: unsupported audio format $inputAudioFormat")
+            return inputAudioFormat
         }
 
         isActive = true

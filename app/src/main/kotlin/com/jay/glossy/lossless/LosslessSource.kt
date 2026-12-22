@@ -43,6 +43,12 @@ data class LosslessStream(
     val provider: String = "",
     /** Byte length of the master when the source reported it, else 0. */
     val contentLength: Long = 0,
+    /**
+     * Built-in Arcod quality code that produced this master (27, 7 or 6), or
+     * 0 for a master from Kuwo, a source module or an addon. Used to step down
+     * one tier when a stream cannot keep up with playback.
+     */
+    val builtInQuality: Int = 0,
 ) {
     /** The container Media3's extractors expect for [codec]. */
     val mimeType: String
@@ -253,7 +259,23 @@ object LosslessSource {
      */
     private val suspendedUntil = LinkedHashMap<String, Long>()
 
+    /**
+     * Per-track ceilings on the built-in Arcod tier, lowered after a master
+     * failed to play or keep up. Bounded and time-limited so a single bad
+     * network moment does not pin a song to CD quality forever.
+     */
+    private val tierDowngrades = LinkedHashMap<String, TierDowngrade>()
+
+    /**
+     * Last built-in quality code handed to the player for a track, or 0 when
+     * the last master came from somewhere else. Kept apart from the stream
+     * cache because [forget] drops the cache before a retry.
+     */
+    private val lastBuiltInQuality = LinkedHashMap<String, Int>()
+
     private data class Entry(val stream: LosslessStream, val expiresAt: Long)
+
+    private data class TierDowngrade(val maxQuality: Int, val expiresAt: Long)
 
     /** A source's answer: a master, or the reason there is none. */
     private data class Answer(val stream: LosslessStream?, val failure: String? = null)
@@ -285,6 +307,8 @@ object LosslessSource {
         addonProbeAt = 0L
         synchronized(cache) { cache.clear() }
         synchronized(suspendedUntil) { suspendedUntil.clear() }
+        synchronized(tierDowngrades) { tierDowngrades.clear() }
+        synchronized(lastBuiltInQuality) { lastBuiltInQuality.clear() }
     }
 
     /**
@@ -328,6 +352,68 @@ object LosslessSource {
             }
         }
 
+    /**
+     * Called when a lossless master stalls or errors during playback. A
+     * built-in Arcod master moves down one quality tier (27 -> 7 -> 6) and
+     * this returns true so the player can reload the track at the lower
+     * bitrate. When CD quality fails too, or the master came from another
+     * source, the track is suspended and the next resolve falls back to
+     * YouTube; false means there is no lower tier to retry.
+     */
+    fun downgradeOrSuspend(videoId: String): Boolean {
+        val quality =
+            cached(videoId)?.builtInQuality
+                ?: synchronized(lastBuiltInQuality) { lastBuiltInQuality[videoId] ?: 0 }
+        if (quality <= 0) {
+            suspendFor(videoId)
+            return false
+        }
+        val nextTier = ARCOD_QUALITY_TIERS.firstOrNull { it < quality }
+        if (nextTier == null) {
+            setTierDowngrade(videoId, ARCOD_QUALITY_TIERS.last())
+            suspendFor(videoId)
+            return false
+        }
+        val cap = minOf(qualityCapFor(videoId), nextTier)
+        setTierDowngrade(videoId, cap)
+        Timber.tag(TAG).d("Lowering lossless quality ceiling for $videoId to $cap (quality $quality failed)")
+        return true
+    }
+
+    private fun qualityCapFor(videoId: String): Int =
+        synchronized(tierDowngrades) {
+            val entry = tierDowngrades[videoId] ?: return MAX_ARCOD_QUALITY
+            if (entry.expiresAt <= System.currentTimeMillis()) {
+                tierDowngrades.remove(videoId)
+                MAX_ARCOD_QUALITY
+            } else {
+                entry.maxQuality
+            }
+        }
+
+    private fun setTierDowngrade(videoId: String, maxQuality: Int) {
+        val now = System.currentTimeMillis()
+        val expiresAt = now + TIER_DOWNGRADE_MS
+        synchronized(tierDowngrades) {
+            if (tierDowngrades.size >= MAX_TIER_DOWNGRADES && videoId !in tierDowngrades) {
+                tierDowngrades.entries.removeAll { it.value.expiresAt <= now }
+                if (tierDowngrades.size >= MAX_TIER_DOWNGRADES) {
+                    tierDowngrades.keys.firstOrNull()?.let(tierDowngrades::remove)
+                }
+            }
+            tierDowngrades[videoId] = TierDowngrade(maxQuality, expiresAt)
+        }
+    }
+
+    private fun rememberBuiltInQuality(videoId: String, quality: Int) {
+        synchronized(lastBuiltInQuality) {
+            if (lastBuiltInQuality.size >= MAX_LAST_QUALITY && videoId !in lastBuiltInQuality) {
+                lastBuiltInQuality.keys.firstOrNull()?.let(lastBuiltInQuality::remove)
+            }
+            lastBuiltInQuality[videoId] = quality
+        }
+    }
+
     /** The host to name in settings, so a URL need not be shown. */
     fun hostOf(url: String): String? = url.trim().toHttpUrlOrNull()?.host
 
@@ -363,7 +449,13 @@ object LosslessSource {
             val base = moduleUrl
             val answer =
                 if (base == null) {
-                    val builtIn = BuiltInLossless.resolve(title, artist, durationSeconds)
+                    val builtIn =
+                        BuiltInLossless.resolve(
+                            title = title,
+                            artist = artist,
+                            durationSeconds = durationSeconds,
+                            maxArcodQuality = qualityCapFor(videoId),
+                        )
                     Answer(
                         stream = builtIn.stream,
                         failure = builtIn.failure.takeIf { builtIn.stream == null && it.isNotBlank() },
@@ -384,6 +476,7 @@ object LosslessSource {
                 return@withContext null
             }
 
+            rememberBuiltInQuality(videoId, stream.builtInQuality)
             remember(videoId, stream)
             record(track, stream.summary())
             Timber.tag(TAG).d("Lossless master for $videoId: ${stream.badge}")
@@ -899,5 +992,10 @@ object LosslessSource {
 
     private const val MAX_CACHED = 512
     private const val MAX_SUSPENDED = 256
+    private const val MAX_TIER_DOWNGRADES = 256
+    private const val MAX_LAST_QUALITY = 512
     private const val FAILURE_SUSPENSION_MS = 10 * 60 * 1000L
+    private const val TIER_DOWNGRADE_MS = 10 * 60 * 1000L
+    private const val MAX_ARCOD_QUALITY = 27
+    private val ARCOD_QUALITY_TIERS = intArrayOf(27, 7, 6)
 }
